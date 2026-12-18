@@ -15,6 +15,7 @@ import type {
   InteractiveSocket,
   UpstreamHelpers,
 } from '../core/interactive.js'
+import { readFileSync } from 'node:fs'
 import { createRetryCache } from '../core/message-store.js'
 import { toMillis } from '../core/time.js'
 import type {
@@ -31,6 +32,8 @@ import type {
   MessageKey,
   MessageRetryOptions,
   MessageStore,
+  MessageType,
+  NormalizedMessage,
   RawInteractiveOptions,
   TemplateButtonsContent,
   SocketAdapter,
@@ -59,6 +62,12 @@ interface BaileysModule {
     ubuntu: (name: string) => unknown
     windows: (name: string) => unknown
   }
+  downloadMediaMessage?: (
+    message: Record<string, unknown>,
+    type: 'buffer' | 'stream',
+    options?: Record<string, unknown>,
+    ctx?: Record<string, unknown>,
+  ) => Promise<Buffer>
 }
 
 interface BaileysSocket {
@@ -76,6 +85,9 @@ interface BaileysSocket {
   sendPresenceUpdate?: (presence: string, jid: string) => Promise<void>
   newsletterFollow?: (jid: string) => Promise<unknown>
   newsletterMute?: (jid: string) => Promise<unknown>
+  readMessages?: (keys: Record<string, unknown>[]) => Promise<void>
+  sendReceipts?: (keys: Record<string, unknown>[], type: string) => Promise<void>
+  sendReceipt?: (jid: string, participant: string | undefined, messageIds: string[], type: string) => Promise<void>
   relayMessage?(
     jid: string,
     message: Record<string, unknown>,
@@ -217,7 +229,13 @@ export class BaileysAdapter implements SocketAdapter {
       }
     }
 
-    return new BaileysLiveSocket(socket, messageStore, options.sendTimeoutMs, mod as unknown as UpstreamHelpers)
+    return new BaileysLiveSocket(
+      socket,
+      messageStore,
+      options.sendTimeoutMs,
+      mod as unknown as UpstreamHelpers,
+      mod,
+    )
   }
 }
 
@@ -244,8 +262,13 @@ function extractStatus(error: unknown): number | undefined {
   return undefined
 }
 
-export function normalizeMessage(message: Record<string, unknown>): import('../types.js').NormalizedMessage {
-  const key = (message.key ?? {}) as { id?: string; remoteJid?: string }
+export function normalizeMessage(message: Record<string, unknown>): NormalizedMessage {
+  const key = (message.key ?? {}) as {
+    id?: string
+    remoteJid?: string
+    participant?: string
+    fromMe?: boolean
+  }
   const content = (message.message ?? {}) as {
     conversation?: string
     extendedTextMessage?: { text?: string }
@@ -296,17 +319,39 @@ export function normalizeMessage(message: Record<string, unknown>): import('../t
 
   const remoteJid = key.remoteJid ?? ''
   const timestamp = toMillis(message.messageTimestamp)
+  const media = unavailable
+    ? { type: 'unknown' as MessageType }
+    : detectMediaType(content as Record<string, unknown>, Boolean(buttonId ?? interactiveId))
+
+  const normalizedKey: MessageKey | undefined = key.id !== undefined || key.remoteJid !== undefined
+    ? {
+        ...(key.id !== undefined ? { id: key.id } : {}),
+        ...(key.remoteJid !== undefined ? { remoteJid: key.remoteJid } : {}),
+        ...(key.participant !== undefined ? { participant: key.participant } : {}),
+        ...(key.fromMe !== undefined ? { fromMe: key.fromMe } : {}),
+      }
+    : undefined
 
   return {
     id: key.id ?? `unknown-${Date.now()}`,
     from: remoteJid,
-    text: content.conversation ?? content.extendedTextMessage?.text ?? buttonText ?? interactiveText ?? '',
+    text: content.conversation ?? content.extendedTextMessage?.text ?? buttonText ?? interactiveText ?? media.caption ?? '',
     timestamp,
     groupId: remoteJid.endsWith('@g.us') ? remoteJid : undefined,
     buttonId: unavailable ? undefined : buttonId ?? interactiveId,
     buttonText: unavailable ? undefined : buttonText ?? interactiveText,
     unavailable: unavailable || undefined,
     unavailableReason,
+    type: media.type,
+    caption: media.caption,
+    mimetype: media.mimetype,
+    fileName: media.fileName,
+    fileSize: media.fileSize,
+    duration: media.duration,
+    voiceNote: media.voiceNote,
+    latitude: media.latitude,
+    longitude: media.longitude,
+    key: normalizedKey,
     raw: message,
   }
 }
@@ -324,12 +369,134 @@ function parseJson<T>(raw: string | undefined): T | undefined {
   }
 }
 
+const MEDIA_UPLOAD_KEYS = ['image', 'video', 'audio', 'document', 'sticker'] as const
+
+function isRemoteUrl(value: string): boolean {
+  return /^(https?|data):/i.test(value)
+}
+
+/**
+ * Baileys acepta `Buffer`, streams y `{ url }`. Las rutas de archivo que
+ * llegan como string se leen a Buffer aquí; las URLs se envuelven en `{ url }`.
+ */
+function resolveMediaUploads(content: Record<string, unknown>): Record<string, unknown> {
+  let changed = false
+  const resolved: Record<string, unknown> = { ...content }
+  for (const key of MEDIA_UPLOAD_KEYS) {
+    const value = resolved[key]
+    if (typeof value !== 'string') continue
+    changed = true
+    resolved[key] = isRemoteUrl(value) ? { url: value } : readFileSync(value)
+  }
+  return changed ? resolved : content
+}
+
+/** Convierte números, strings numéricos y `Long` de protobuf a number. */
+function toNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? parsed : undefined
+  }
+  if (value !== null && typeof value === 'object' && 'low' in value) {
+    const { low, high } = value as { low?: unknown; high?: unknown }
+    if (typeof low === 'number') {
+      const highValue = typeof high === 'number' ? high : 0
+      return highValue * 4_294_967_296 + (low >>> 0)
+    }
+  }
+  return undefined
+}
+
+interface MediaFields {
+  type: MessageType
+  caption?: string
+  mimetype?: string
+  fileName?: string
+  fileSize?: number
+  duration?: number
+  voiceNote?: boolean
+  latitude?: number
+  longitude?: number
+}
+
+/** Detecta el tipo de contenido de un mensaje entrante y sus metadatos de medio. */
+function detectMediaType(content: Record<string, unknown>, hasButtonReply: boolean): MediaFields {
+  const image = content.imageMessage as Record<string, unknown> | undefined
+  if (image) {
+    return {
+      type: 'image',
+      caption: typeof image.caption === 'string' ? image.caption : undefined,
+      mimetype: typeof image.mimetype === 'string' ? image.mimetype : undefined,
+      fileSize: toNumber(image.fileLength),
+    }
+  }
+  const video = content.videoMessage as Record<string, unknown> | undefined
+  if (video) {
+    return {
+      type: 'video',
+      caption: typeof video.caption === 'string' ? video.caption : undefined,
+      mimetype: typeof video.mimetype === 'string' ? video.mimetype : undefined,
+      fileSize: toNumber(video.fileLength),
+      duration: toNumber(video.seconds),
+    }
+  }
+  const audio = content.audioMessage as Record<string, unknown> | undefined
+  if (audio) {
+    return {
+      type: 'audio',
+      mimetype: typeof audio.mimetype === 'string' ? audio.mimetype : undefined,
+      duration: toNumber(audio.seconds),
+      voiceNote: audio.ptt === true || undefined,
+    }
+  }
+  const document = content.documentMessage as Record<string, unknown> | undefined
+  if (document) {
+    return {
+      type: 'document',
+      caption: typeof document.caption === 'string' ? document.caption : undefined,
+      mimetype: typeof document.mimetype === 'string' ? document.mimetype : undefined,
+      fileName: typeof document.fileName === 'string' ? document.fileName : undefined,
+      fileSize: toNumber(document.fileLength),
+    }
+  }
+  const sticker = content.stickerMessage as Record<string, unknown> | undefined
+  if (sticker) {
+    return { type: 'sticker', mimetype: typeof sticker.mimetype === 'string' ? sticker.mimetype : undefined }
+  }
+  const location = content.locationMessage as Record<string, unknown> | undefined
+  if (location) {
+    return {
+      type: 'location',
+      latitude: toNumber(location.degreesLatitude),
+      longitude: toNumber(location.degreesLongitude),
+    }
+  }
+  const liveLocation = content.liveLocationMessage as Record<string, unknown> | undefined
+  if (liveLocation) {
+    return {
+      type: 'live-location',
+      latitude: toNumber(liveLocation.degreesLatitude),
+      longitude: toNumber(liveLocation.degreesLongitude),
+    }
+  }
+  if (content.contactMessage !== undefined) return { type: 'contact' }
+  if (content.pollCreationMessage !== undefined) return { type: 'poll' }
+  if (content.reactionMessage !== undefined) return { type: 'reaction' }
+  if (hasButtonReply) return { type: 'button' }
+  if (content.conversation !== undefined || content.extendedTextMessage !== undefined) {
+    return { type: 'text' }
+  }
+  return { type: 'unknown' }
+}
+
 class BaileysLiveSocket implements LiveSocket {
   constructor(
     private readonly socket: BaileysSocket,
     private readonly store?: MessageStore,
     private readonly sendTimeoutMs = 0,
     private readonly upstream?: UpstreamHelpers,
+    private readonly module?: BaileysModule,
   ) {}
 
   /** Timeout compartido por `sendMessage` y `relayMessage`. */
@@ -674,6 +841,61 @@ class BaileysLiveSocket implements LiveSocket {
     }, this.interactiveDeps()), 'relayMessage')
     this.rememberInteractive(result, to, options.metadata)
     return { id: this.resultId(result, options.metadata) }
+  }
+
+  async sendMedia(
+    to: string,
+    content: Record<string, unknown>,
+    metadata?: Record<string, unknown>,
+  ): Promise<{ id: string }> {
+    const resolved = resolveMediaUploads(content)
+    const result = await this.send(to, resolved, metadata)
+    this.remember(resolved, to, result?.key?.id, this.messageId(metadata))
+    return { id: this.resultId(result, metadata) }
+  }
+
+  async sendReaction(to: string, key: MessageKey, reaction: string): Promise<{ id: string }> {
+    const fullKey: Record<string, unknown> = {
+      remoteJid: key.remoteJid ?? to,
+      id: key.id,
+      fromMe: key.fromMe ?? false,
+      ...(key.participant ? { participant: key.participant } : {}),
+    }
+    const result = await this.send(to, { react: { text: reaction, key: fullKey } })
+    return { id: this.resultId(result) }
+  }
+
+  async sendReadReceipt(to: string, keys: MessageKey[], type: 'read' = 'read'): Promise<void> {
+    const socket = this.socket
+    const rawKeys = keys as Array<Record<string, unknown>>
+    if (socket.readMessages) {
+      await socket.readMessages(rawKeys)
+      return
+    }
+    if (socket.sendReceipts) {
+      await socket.sendReceipts(rawKeys, type)
+      return
+    }
+    if (socket.sendReceipt) {
+      const ids = keys
+        .map((key) => key.id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0)
+      await socket.sendReceipt(to, undefined, ids, type)
+      return
+    }
+    throw new Error('el socket no soporta acuses de lectura')
+  }
+
+  async downloadMedia(message: NormalizedMessage): Promise<Buffer> {
+    const download = this.module?.downloadMediaMessage
+    if (!download) {
+      throw new Error('la versión de Baileys instalada no exporta downloadMediaMessage')
+    }
+    const raw = message.raw as Record<string, unknown> | undefined
+    if (!raw) {
+      throw new Error('downloadMedia requiere el mensaje crudo (message.raw)')
+    }
+    return await download(raw, 'buffer', {})
   }
 
   isHealthy(): boolean {

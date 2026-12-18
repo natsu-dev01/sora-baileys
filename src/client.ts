@@ -26,6 +26,8 @@ import type {
   ConnectionState,
   ListMessageContent,
   LiveSocket,
+  MediaSendOptions,
+  MediaSource,
   MessageKey,
   MessageStore,
   NormalizedMessage,
@@ -292,6 +294,136 @@ export class BaileysClient {
     const queuedId = this.queue.enqueue({ to, text, id, kind: 'text', metadata }, id)
     this.events.emit('queued', { id: queuedId, size: this.queue.size })
     return { id: queuedId, queued: true }
+  }
+
+  /**
+   * Envía contenido multimedia crudo en formato Baileys: `{ image, caption }`,
+   * `{ video, gifPlayback }`, `{ audio, ptt }`, `{ document, mimetype, fileName }`,
+   * `{ sticker }`, `{ poll }`, `{ location }`… Pasa por la misma cola, ritmo y stats.
+   */
+  async sendMedia(
+    to: string,
+    content: Record<string, unknown>,
+    options: MediaSendOptions = {},
+  ): Promise<{ id: string; queued: boolean }> {
+    const media = this.buildMediaContent(content, options)
+    const caption = typeof media.caption === 'string' ? media.caption : ''
+    const id = pickId(options.metadata?.id) ?? `local-${++messageSequence}`
+    return this.sendPayload({
+      to,
+      text: caption,
+      id,
+      kind: 'media',
+      media,
+      metadata: {
+        ...options.metadata,
+        id,
+        ...(options.quoted !== undefined ? { quoted: options.quoted } : {}),
+      },
+    }, 'sendMedia')
+  }
+
+  /** Envía una imagen desde buffer, URL, ruta de archivo o stream. */
+  sendImage(to: string, source: MediaSource, options: MediaSendOptions = {}): Promise<{ id: string; queued: boolean }> {
+    return this.sendMedia(to, { image: normalizeMediaSource(source) }, options)
+  }
+
+  /** Envía un video; usa `gifPlayback` o `ptv` para GIF y nota de video. */
+  sendVideo(to: string, source: MediaSource, options: MediaSendOptions = {}): Promise<{ id: string; queued: boolean }> {
+    return this.sendMedia(to, { video: normalizeMediaSource(source) }, options)
+  }
+
+  /** Envía audio; `ptt: true` lo convierte en nota de voz. */
+  sendAudio(to: string, source: MediaSource, options: MediaSendOptions = {}): Promise<{ id: string; queued: boolean }> {
+    return this.sendMedia(to, { audio: normalizeMediaSource(source) }, options)
+  }
+
+  /** Envía un sticker; `isAnimated: true` para stickers animados. */
+  sendSticker(to: string, source: MediaSource, options: MediaSendOptions = {}): Promise<{ id: string; queued: boolean }> {
+    return this.sendMedia(to, { sticker: normalizeMediaSource(source) }, options)
+  }
+
+  /**
+   * Envía un documento. El `mimetype` es obligatorio: se infiere del
+   * `fileName` cuando se omite y no se reconoce la extensión.
+   */
+  sendDocument(to: string, source: MediaSource, options: MediaSendOptions = {}): Promise<{ id: string; queued: boolean }> {
+    const fileName = options.fileName?.trim() || undefined
+    const mimetype = options.mimetype ?? (fileName ? inferMimeType(fileName) : undefined)
+    if (!mimetype) {
+      return Promise.reject(new Error('sendDocument requiere mimetype o un fileName con extensión conocida'))
+    }
+    return this.sendMedia(to, {
+      document: normalizeMediaSource(source),
+      mimetype,
+      ...(fileName ? { fileName } : {}),
+    }, options)
+  }
+
+  /**
+   * Reacciona a un mensaje con un emoji (`''` la retire). Envío directo, sin cola:
+   * una reacción perdida no merece reintentos. Requiere conexión activa.
+   */
+  async sendReaction(to: string, key: MessageKey, reaction: string): Promise<void> {
+    const socket = this.socket
+    if (this.state !== 'connected' || !socket) {
+      throw new Error('sendReaction requiere una conexión activa')
+    }
+    if (!socket.sendReaction) {
+      throw new Error('el adaptador no soporta reacciones')
+    }
+    if (!key?.id) {
+      throw new Error('sendReaction requiere la clave del mensaje (id)')
+    }
+    const release = await this.limiter.acquire(to)
+    try {
+      await socket.sendReaction(to, key, reaction)
+    } finally {
+      release()
+    }
+  }
+
+  /**
+   * Marca como leídos los mensajes dados. `keys` suele venir de `message.key`
+   * de los mensajes recibidos.
+   */
+  async sendRead(to: string, keys: MessageKey[]): Promise<void> {
+    if (!Array.isArray(keys) || keys.length === 0) {
+      throw new Error('sendRead requiere al menos una clave de mensaje')
+    }
+    const socket = this.socket
+    if (this.state !== 'connected' || !socket) {
+      throw new Error('sendRead requiere una conexión activa')
+    }
+    if (!socket.sendReadReceipt) {
+      throw new Error('el adaptador no soporta acuses de lectura')
+    }
+    await socket.sendReadReceipt(to, keys)
+  }
+
+  /** Descarga el medio de un mensaje entrante como Buffer. */
+  async downloadMedia(message: NormalizedMessage): Promise<Buffer> {
+    const socket = this.socket
+    if (!socket?.downloadMedia) {
+      throw new Error('el adaptador no soporta la descarga de medios')
+    }
+    return await socket.downloadMedia(message)
+  }
+
+  /** Fusiona las opciones de multimedia con el contenido base sin pisar campos explícitos. */
+  private buildMediaContent(base: Record<string, unknown>, options: MediaSendOptions): Record<string, unknown> {
+    const content: Record<string, unknown> = { ...base }
+    if (options.caption !== undefined && content.caption === undefined) content.caption = options.caption
+    if (options.mentions !== undefined) content.mentions = options.mentions
+    if (options.mentionAll) content.mentionAll = true
+    if (options.mimetype !== undefined && content.mimetype === undefined) content.mimetype = options.mimetype
+    if (options.fileName !== undefined && content.fileName === undefined) content.fileName = options.fileName
+    if (options.ptt) content.ptt = true
+    if (options.seconds !== undefined && content.seconds === undefined) content.seconds = options.seconds
+    if (options.gifPlayback) content.gifPlayback = true
+    if (options.ptv) content.ptv = true
+    if (options.isAnimated) content.isAnimated = true
+    return content
   }
 
   /**
@@ -599,6 +731,11 @@ export class BaileysClient {
   ): Promise<{ id: string; kind: OutboundKind }> {
     const metadata = this.sendMetadata(payload)
     switch (payload.kind) {
+      case 'media': {
+        if (!socket.sendMedia) throw new Error('adapter does not support media')
+        const mediaResult = await socket.sendMedia(payload.to, payload.media ?? {}, metadata)
+        return { id: mediaResult.id, kind: 'media' }
+      }
       case 'buttons':
         if (!socket.sendButtons) throw new Error('adapter does not support buttons')
         const buttonsResult = await socket.sendButtons(payload.to, payload.text, payload.buttons ?? [], {
@@ -1102,8 +1239,61 @@ function pickId(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+/**
+ * Normaliza el origen de un medio: las URLs pasan a `{ url }` (formato de
+ * Baileys) y las rutas de archivo viajan tal cual; el adaptador las convierte
+ * a Buffer al enviar.
+ */
+function normalizeMediaSource(source: MediaSource): unknown {
+  if (typeof source === 'string' && /^(https?|data):/i.test(source)) {
+    return { url: source }
+  }
+  return source
+}
+
+const MIME_BY_EXTENSION: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  mp4: 'video/mp4',
+  mkv: 'video/x-matroska',
+  '3gp': 'video/3gpp',
+  mp3: 'audio/mpeg',
+  mpga: 'audio/mpeg',
+  oga: 'audio/ogg',
+  ogg: 'audio/ogg',
+  opus: 'audio/ogg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  pdf: 'application/pdf',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  txt: 'text/plain',
+  csv: 'text/csv',
+  json: 'application/json',
+  zip: 'application/zip',
+  rar: 'application/vnd.rar',
+  '7z': 'application/x-7z-compressed',
+  apk: 'application/vnd.android.package-archive',
+}
+
+/** Infiere el MIME type a partir de la extensión del nombre de archivo. */
+function inferMimeType(fileName: string): string | undefined {
+  const segments = fileName.split('.')
+  const extension = segments.length > 1 ? segments[segments.length - 1]?.toLowerCase() : undefined
+  return extension ? MIME_BY_EXTENSION[extension] : undefined
+}
+
 function supportsKind(socket: LiveSocket, kind: OutboundKind): boolean {
   switch (kind) {
+    case 'media': return Boolean(socket.sendMedia)
     case 'buttons': return Boolean(socket.sendButtons)
     case 'interactive': return Boolean(socket.sendInteractive)
     case 'carousel': return Boolean(socket.sendCarousel)

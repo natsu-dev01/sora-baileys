@@ -96,6 +96,16 @@ export class MockAdapter implements SocketAdapter {
       buttonText: message.buttonText,
       unavailable: message.unavailable,
       unavailableReason: message.unavailableReason,
+      type: message.type,
+      caption: message.caption,
+      mimetype: message.mimetype,
+      fileName: message.fileName,
+      fileSize: message.fileSize,
+      duration: message.duration,
+      voiceNote: message.voiceNote,
+      latitude: message.latitude,
+      longitude: message.longitude,
+      key: message.key,
       raw: message.raw,
     })
   }
@@ -185,6 +195,22 @@ export class MockAdapter implements SocketAdapter {
     return this.current?.sentRawInteractive ?? []
   }
 
+  get sentMedia(): Array<{ to: string; content: Record<string, unknown> }> {
+    return this.current?.sentMedia ?? []
+  }
+
+  get sentReactions(): Array<{ to: string; key: MessageKey; reaction: string }> {
+    return this.current?.sentReactions ?? []
+  }
+
+  get readReceipts(): Array<{ to: string; keys: MessageKey[] }> {
+    return this.current?.readReceipts ?? []
+  }
+
+  get downloadedMedia(): Array<{ id: string }> {
+    return this.current?.downloadedMedia ?? []
+  }
+
   /** Reenvíos solicitados en el socket activo. */
   get resendRequests(): Array<{ key: MessageKey; raw?: unknown }> {
     return this.current?.resendRequests ?? []
@@ -257,6 +283,10 @@ class MockSocket implements LiveSocket {
   readonly sentLists: Array<{ to: string; content: ListMessageContent }> = []
   readonly sentTemplates: Array<{ to: string; content: TemplateButtonsContent }> = []
   readonly sentRawInteractive: Array<{ to: string; content: Record<string, unknown> }> = []
+  readonly sentMedia: Array<{ to: string; content: Record<string, unknown> }> = []
+  readonly sentReactions: Array<{ to: string; key: MessageKey; reaction: string }> = []
+  readonly readReceipts: Array<{ to: string; keys: MessageKey[] }> = []
+  readonly downloadedMedia: Array<{ id: string }> = []
   readonly resendRequests: Array<{ key: MessageKey; raw?: unknown }> = []
   readonly sentMetadata: Array<Record<string, unknown>> = []
   readonly presences: Array<{ presence: string; jid: string }> = []
@@ -351,6 +381,36 @@ class MockSocket implements LiveSocket {
     this.sentMetadata.push({ ...options?.metadata })
     this.sentRawInteractive.push({ to, content })
     return { id: `mock-interactive-raw-${++counter}` }
+  }
+
+  async sendMedia(
+    to: string,
+    content: Record<string, unknown>,
+    metadata?: Record<string, unknown>,
+  ): Promise<{ id: string }> {
+    if (this.closed) throw new Error('socket closed')
+    await delay(this.opts.latencyMs)
+    if (this.opts.shouldFail()) throw new Error('mock send failure')
+    this.sentMetadata.push({ ...metadata })
+    this.sentMedia.push({ to, content })
+    return { id: `mock-media-${++counter}` }
+  }
+
+  async sendReaction(to: string, key: MessageKey, reaction: string): Promise<{ id: string }> {
+    if (this.closed) throw new Error('socket closed')
+    this.sentReactions.push({ to, key, reaction })
+    return { id: `mock-reaction-${++counter}` }
+  }
+
+  async sendReadReceipt(to: string, keys: MessageKey[]): Promise<void> {
+    if (this.closed) throw new Error('socket closed')
+    this.readReceipts.push({ to, keys })
+  }
+
+  async downloadMedia(message: NormalizedMessage): Promise<Buffer> {
+    if (this.closed) throw new Error('socket closed')
+    this.downloadedMedia.push({ id: message.id })
+    return Buffer.from(`mock-media:${message.id}`)
   }
 
   async requestMessageResend(key: MessageKey, raw?: unknown): Promise<void> {

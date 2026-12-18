@@ -232,7 +232,7 @@ export interface AdvancedOutbound {
   options?: Record<string, unknown>
 }
 
-export type OutboundKind = 'text' | 'buttons' | 'interactive' | 'carousel' | 'list' | 'template' | 'raw'
+export type OutboundKind = 'text' | 'media' | 'buttons' | 'interactive' | 'carousel' | 'list' | 'template' | 'raw'
 
 export interface OutboundMessage {
   to: string
@@ -242,11 +242,29 @@ export interface OutboundMessage {
   buttons?: ButtonInput[]
   interactiveButtons?: ButtonInput[]
   cards?: Array<CarouselCard | CarouselCardInput>
+  /** Contenido multimedia en formato Baileys (`{ image, caption }`, `{ audio, ptt }`…). */
+  media?: Record<string, unknown>
   advanced?: AdvancedOutbound
   header?: string
   footer?: string
   metadata?: Record<string, unknown>
 }
+
+/** Tipo de contenido detectado en un mensaje normalizado. */
+export type MessageType =
+  | 'text'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'document'
+  | 'sticker'
+  | 'location'
+  | 'live-location'
+  | 'contact'
+  | 'poll'
+  | 'reaction'
+  | 'button'
+  | 'unknown'
 
 export interface NormalizedMessage {
   id: string
@@ -260,7 +278,62 @@ export interface NormalizedMessage {
   unavailable?: boolean
   /** Detalle del stub (CIPHERTEXT, mensaje ausente, etc.). */
   unavailableReason?: string
+  /** Tipo de contenido detectado (imagen, audio, documento…). */
+  type?: MessageType
+  /** Pie de imagen, video o documento asociado al medio. */
+  caption?: string
+  /** MIME type del medio (`image/jpeg`, `audio/ogg`…). */
+  mimetype?: string
+  /** Nombre del archivo en mensajes de documento. */
+  fileName?: string
+  /** Tamaño del medio en bytes. */
+  fileSize?: number
+  /** Duración del audio o video en segundos. */
+  duration?: number
+  /** true si el audio es una nota de voz (PTT). */
+  voiceNote?: boolean
+  /** Latitud de mensajes de ubicación. */
+  latitude?: number
+  /** Longitud de mensajes de ubicación. */
+  longitude?: number
+  /** Clave del mensaje; úsala para reaccionar o citar (`sendReaction`, `quoted`). */
+  key?: MessageKey
   raw?: unknown
+}
+
+/** Origen de un medio: buffer en memoria, URL, ruta de archivo o stream. */
+export type MediaSource =
+  | Buffer
+  | string
+  | { url: string | URL }
+  | { stream: unknown }
+
+/** Opciones compartidas por todos los envíos multimedia. */
+export interface MediaSendOptions {
+  /** Pie de imagen, video o documento. */
+  caption?: string
+  /** Mensaje a citar (la `raw` de un `NormalizedMessage` u otra WAMessage). */
+  quoted?: unknown
+  /** JIDs mencionados en el mensaje. */
+  mentions?: string[]
+  /** Mencionar a todos los participantes del grupo. */
+  mentionAll?: boolean
+  /** MIME type del medio; en documentos se infiere de `fileName` si se omite. */
+  mimetype?: string
+  /** Nombre del archivo (documentos). */
+  fileName?: string
+  /** Enviar el audio como nota de voz. */
+  ptt?: boolean
+  /** Duración del audio en segundos. */
+  seconds?: number
+  /** Reproducir el video como GIF en bucle. */
+  gifPlayback?: boolean
+  /** Enviar el video como nota de video. */
+  ptv?: boolean
+  /** Marcar el sticker como animado. */
+  isAnimated?: boolean
+  /** Metadatos adicionales (id, timestamp, statusJidList…). */
+  metadata?: Record<string, unknown>
 }
 
 export interface ButtonReply extends NormalizedMessage {
@@ -396,6 +469,14 @@ export interface LiveSocket {
     content: Record<string, unknown>,
     options?: RawInteractiveOptions,
   ): Promise<{ id: string }>
+  /** Envía contenido multimedia crudo (`{ image, caption }`, `{ audio, ptt }`…). */
+  sendMedia?(to: string, content: Record<string, unknown>, metadata?: Record<string, unknown>): Promise<{ id: string }>
+  /** Reacciona a un mensaje con un emoji; `key` es la clave del mensaje original. */
+  sendReaction?(to: string, key: MessageKey, reaction: string): Promise<{ id: string }>
+  /** Marca mensajes como leídos (`read` por defecto). */
+  sendReadReceipt?(to: string, keys: MessageKey[], type?: 'read'): Promise<void>
+  /** Descarga el medio de un mensaje entrante como Buffer. */
+  downloadMedia?(message: NormalizedMessage): Promise<Buffer>
   isHealthy?(): boolean | Promise<boolean>
   disconnect?(): Promise<void>
   requestPairingCode?(phoneNumber: string): Promise<string>

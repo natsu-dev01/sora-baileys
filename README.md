@@ -144,6 +144,62 @@ await client.sendCarousel(msg.from, [
 ])
 ```
 
+## Multimedia, citas y reacciones
+
+```js
+// Desde buffer, URL o ruta de archivo
+await client.sendImage(msg.from, fs.readFileSync('./foto.jpg'), { caption: 'mi foto' })
+await client.sendImage(msg.from, 'https://cdn.test/imagen.jpg')
+await client.sendVideo(msg.from, './clip.mp4', { gifPlayback: true })
+await client.sendAudio(msg.from, './nota.ogg', { ptt: true, seconds: 12 }) // nota de voz
+await client.sendDocument(msg.from, './reporte.pdf', { fileName: 'reporte.pdf' }) // mimetype inferido
+await client.sendSticker(msg.from, './selo.webp', { isAnimated: true })
+
+// Contenido crudo en formato Baileys (polls, ubicación, contacto…)
+await client.sendMedia(msg.from, {
+  poll: { name: '¿Te gusta?', values: ['Sí', 'No'] },
+})
+```
+
+- Todo pasa por la misma cola, ritmo anti-ban y estadísticas que el texto: si mandas una imagen durante una caída, se reenvía al reconectar.
+- Las URLs se envuelven en `{ url }` y las rutas de archivo se leen a `Buffer` en el adaptador.
+- `sendDocument` exige `mimetype`: se infiere de `fileName` (pdf, docx, xlsx, mp3, zip…) o pasalo a mano.
+- `quoted` funciona en `sendText` y en todos los envíos multimedia:
+
+```js
+await client.sendText(msg.from, 'respondiendo', { quoted: msg.raw })
+await client.sendImage(msg.from, buffer, { caption: 'copiado', quoted: msg.raw })
+```
+
+### Reacciones y lecturas
+
+```js
+// Reaccionar con un emoji ('' la retira). Envío directo: requiere conexión activa.
+await client.sendReaction(msg.from, msg.key, '🔥')
+
+// Marcar como leídos (las claves suelen venir de los mensajes recibidos)
+await client.sendRead(msg.from, [msg.key])
+
+// Descargar el medio de un mensaje entrante
+if (msg.type === 'image') {
+  const buffer = await client.downloadMedia(msg)
+}
+```
+
+### Mensajes entrantes normalizados
+
+Además de `text`/`from`/`id`, cada `message` trae:
+
+| Campo | Descripción |
+| --- | --- |
+| `type` | `text`, `image`, `video`, `audio`, `document`, `sticker`, `location`, `live-location`, `contact`, `poll`, `reaction`, `button`, `unknown` |
+| `caption` | Pie de foto/video/documento (también cae en `text` si no hay otro texto) |
+| `mimetype` | MIME type del medio |
+| `fileName` / `fileSize` | Documento: nombre y tamaño en bytes |
+| `duration` / `voiceNote` | Duración en segundos y si el audio es nota de voz |
+| `latitude` / `longitude` | Coordenadas de ubicación |
+| `key` | Clave del mensaje (`id`, `remoteJid`, `participant`, `fromMe`), lista para `sendReaction` o `quoted` |
+
 ## API principal
 
 ### `new BaileysClient(options)`
@@ -174,7 +230,12 @@ await client.sendCarousel(msg.from, [
 - `start(): Promise<void>` — arranca el ciclo (idempotente).
 - `stop(): Promise<void>` — detiene, guarda credenciales y suelta el socket (idempotente).
 - `restart(): Promise<void>` — `stop()` + limpieza + `start()`.
-- `sendText(to, text, metadata?): Promise<{id, queued}>` — envía o encola.
+- `sendText(to, text, metadata?): Promise<{id, queued}>` — envía o encola. Acepta `quoted` en metadata.
+- `sendImage/sendVideo/sendAudio/sendDocument/sendSticker(to, source, options?)` — multimedia desde buffer, URL o archivo; pasa por cola y anti-ban.
+- `sendMedia(to, content, options?)` — contenido multimedia crudo en formato Baileys (polls, ubicación…).
+- `sendReaction(to, key, reaction)` — reacciona a un mensaje con un emoji (`''` la retira); directo, sin cola.
+- `sendRead(to, keys)` — marca mensajes como leídos.
+- `downloadMedia(message)` — descarga el medio de un mensaje entrante como Buffer.
 - `sendButtons(to, text, buttons, options?): Promise<{id, queued}>` — respuesta rápida (máx. 3) o botones avanzados.
 - `sendInteractive(to, text, buttons, options?)` — URL, llamada, copiar, listas y flows.
 - `sendCarousel(to, cards, options?)` — hasta 10 tarjetas con multimedia y botones.

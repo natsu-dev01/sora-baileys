@@ -35,6 +35,13 @@ client.on('message', async (message) => {
 
   if (text === 'ping') {
     await client.sendText(message.from, 'pong 🤖')
+  } else if (text === '/foto') {
+    await client.sendImage(message.from, 'https://picsum.photos/640/480', {
+      caption: 'foto de ejemplo 📷',
+      quoted: message.raw,
+    })
+  } else if (text === '/reaccion') {
+    await client.sendReaction(message.from, message.key, '🔥')
   } else if (text === '/botones') {
     await client.sendButtons(
       message.from,
