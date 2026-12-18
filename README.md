@@ -216,6 +216,8 @@ Además de `text`/`from`/`id`, cada `message` trae:
 | `staleAfterMs` | `120000` | Sin actividad durante este tiempo se fuerza reconexión. |
 | `reconnectOnLoggedOut` | `false` | Reconectar incluso tras logout. |
 | `reconnectOnBanned` | `false` | Reconectar incluso tras `403`. |
+| `reconnectOnReplaced` | `false` | Reconectar incluso si la sesión fue reemplazada (`440`). |
+| `staleConfirmBeats` | `2` | Latidos `stale` con socket sano antes de forzar reconexión. |
 | `restartDelayMs` | `250` | Pausa antes de recrear el socket tras un `restart` interno. |
 | `queue` | `{maxSize:1000,ttlMs:300000,maxAttempts:5}` | Cola de mensajes pendientes. |
 | `adapter` | `BaileysAdapter` | Transporte inyectable. |
@@ -224,6 +226,7 @@ Además de `text`/`from`/`id`, cada `message` trae:
 | `retry` | ver abajo | Reintentos de descifrado y reenvío de mensajes. |
 | `autoFollowNewsletters` | `[]` | Canales a seguir al conectar, sin logs ni eventos. |
 | `sending` | ver abajo | Velocidad, ritmo anti-ban y señales de escritura. |
+| `antiBan` | — (sin topes) | Topes por grupo/chat/link, calentamiento y horas tranquilas. Ver sección Anti-ban. |
 
 ### Métodos
 
@@ -236,6 +239,7 @@ Además de `text`/`from`/`id`, cada `message` trae:
 - `sendReaction(to, key, reaction)` — reacciona a un mensaje con un emoji (`''` la retira); directo, sin cola.
 - `sendRead(to, keys)` — marca mensajes como leídos.
 - `downloadMedia(message)` — descarga el medio de un mensaje entrante como Buffer.
+- `extractLinks(textOrMessage)` / `extractGroupInviteLinks(…)` / `inspectLinks(…)` — helpers de links (aceptan texto o mensaje).
 - `sendButtons(to, text, buttons, options?): Promise<{id, queued}>` — respuesta rápida (máx. 3) o botones avanzados.
 - `sendInteractive(to, text, buttons, options?)` — URL, llamada, copiar, listas y flows.
 - `sendCarousel(to, cards, options?)` — hasta 10 tarjetas con multimedia y botones.
@@ -336,14 +340,67 @@ Pon `messagesPerMinute: 0` y `perRecipientCooldownMs: 0` si necesitas envíos si
 
 Otras medidas ya activas: backoff con jitter en reconexiones, dedupe por id en la cola, guardado de credenciales serializado y sin borrado de sesión tras un logout.
 
+## Anti-ban: grupos, links y calentamiento
+
+La capa `antiBan` añade topes de ritmo por **grupo**, **chat** y **link**, pensados sobre todo para evitar el baneo al **compartir links de invitación a grupo** (el vector más común). Se activa con la opción `antiBan`:
+
+| Valor | Efecto |
+| --- | --- |
+| (sin definir) | No aplica ningún tope (comportamiento clásico). |
+| `true` / `'balanced'` | Preset equilibrado: protege sin frenar el uso legítimo. |
+| `'paranoid'` | Preset estricto para números calientes o campañas sensibles. |
+| objeto | Se fusiona sobre el preset equilibrado (tú ganas). |
+
+```js
+const client = new BaileysClient({
+  // ...
+  antiBan: {
+    maxGroupsPerHour: 40,        // grupos *distintos* por hora
+    groupCooldownMs: 2000,       // espera mínima entre mensajes al mismo grupo
+    maxPerChatPerHour: 60,       // tope horario por chat
+    maxPerChatPerDay: 400,       // tope diario por chat
+    maxLinkSendsPerHour: 30,     // envíos con cualquier link por hora
+    maxInviteSharesPerHour: 8,   // shares de invite-link por hora
+    inviteCooldownMs: 90_000,    // espera entre shares de invite-link
+    blockShorteners: false,      // lanza error al enviar bit.ly/tinyurl…
+    warmup: { enabled: true, messages: 50, maxDelayMs: 2000 }, // número nuevo
+    quietHours: { start: 1, end: 6, delayMs: 5000 },           // menos ritmo de madrugada
+  },
+})
+```
+
+- **Invites y links**: `sendText`/`sendImage`… detectan los links en el texto. Compartir un `https://chat.whatsapp.com/…` respeta `inviteCooldownMs` y `maxInviteSharesPerHour`; al superar un tope duro se lanza `AntiBanError` (con `code`) en vez de encolar, para no reintentar de inmediato.
+- **Grupos**: además del cooldown por grupo, `maxGroupsPerHour` limita cuántos grupos *nuevos* tocas por hora (evita el patrón "martillar" miles de grupos).
+- **Calentamiento**: con `warmup.enabled` lleva un contador persistido (`<sessionDir>/antiban-warmup.json`); los primeros envíos van más lentos y llegan al ritmo completo a partir de `messages` envíos.
+- **Horas tranquilas**: `quietHours` añade una espera extra en franjas horarias (por defecto reduce el ritmo, no para el bot).
+
+### Errores y eventos
+
+Los bloqueos duros lanzan `AntiBanError` (`error.code` ∈ `SHORTENER_BLOCKED`, `GROUP_LIMIT`, `CHAT_HOUR_LIMIT`, `CHAT_DAY_LIMIT`, `LINK_LIMIT`, `INVITE_LIMIT`). Captúralo con `isAntiBanError(error)`.
+
+### Extraer links de mensajes entrantes
+
+`normalizeMessage` ya rellena `msg.links` y `msg.groupInviteLinks`. Además el cliente expone helpers:
+
+```js
+client.on('message', (msg) => {
+  const invites = client.extractGroupInviteLinks(msg) // ['https://chat.whatsapp.com/…']
+  const info = client.inspectLinks(msg)               // { links, invites, shorteners, classes }
+})
+```
+
+También puedes importar las funciones puras: `extractLinks`, `extractGroupInviteLinks`, `classifyLink`, `isGroupInviteLink`, `inspectLinks`, `BALANCED_ANTIBAN`, `PARANOID_ANTIBAN`.
+
 ## Estado de la sesión
 
 - `loggedOut` (401) y `badSession` (500) detienen por defecto: requieren borrar la carpeta de sesión y volver a vincular.
 - `forbidden` (403) se trata como `banned` y detiene por defecto.
+- `connectionReplaced` (440) —la sesión se abrió en otro dispositivo— **detiene** por defecto: reconectar solo produce un bucle de choques. Actívalo con `reconnectOnReplaced: true` si asumes el riesgo.
 - `restartRequired` (515) provoca un reinicio controlado del socket sin esperar el backoff completo.
-- `network`, `connectionLost`, `timedOut` y `connectionReplaced` reconectan con backoff.
+- `network`, `connectionLost` y `timedOut` reconectan con backoff.
+- Un socket sano pero sin actividad (`stale`) se confirma en varios latidos antes de reconectar (`staleConfirmBeats`, por defecto 2), para no cortar chats tranquilos. Un socket realmente caído (`!healthy`) se corta al instante.
 
-Puedes cambiar este comportamiento con `reconnectOnLoggedOut`, `reconnectOnBanned` y `maxReconnectAttempts`.
+Puedes cambiar este comportamiento con `reconnectOnLoggedOut`, `reconnectOnBanned`, `reconnectOnReplaced`, `staleConfirmBeats` y `maxReconnectAttempts`.
 
 ## Escribir tu propio adaptador
 

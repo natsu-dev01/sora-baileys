@@ -10,6 +10,18 @@ import { createMessageStore, createRetryCache } from './core/message-store.js'
 import { RetryQueue } from './core/queue.js'
 import { resolveSending, SendLimiter } from './core/sender.js'
 import type { ResolvedSending } from './core/sender.js'
+import {
+  AntiBanPolicy,
+  BALANCED_ANTIBAN,
+  PARANOID_ANTIBAN,
+  extractGroupInviteLinks,
+  extractLinks,
+  inspectLinks,
+  isAntiBanError,
+  type AdmitContext,
+  type AntiBanOptions,
+} from './core/antiban.js'
+import { DebouncedWriter, JsonFileStore } from './store/file-store.js'
 import type {
   AdvancedInteractiveOptions,
   AuthSession,
@@ -54,14 +66,28 @@ interface ResolvedOptions {
   restartDelayMs: number
   reconnectOnLoggedOut: boolean
   reconnectOnBanned: boolean
+  reconnectOnReplaced: boolean
+  /** Latidos consecutivos de `stale` con socket sano antes de forzar reconexión. */
+  staleConfirmBeats: number
   queue: NonNullable<ClientOptions['queue']>
   socketOptions: Record<string, unknown>
   retry: NonNullable<ClientOptions['retry']>
   autoFollowNewsletters: string[]
   sending: ResolvedSending
+  antiBan: AntiBanOptions
 }
 
 let messageSequence = 0
+
+/** Estado persistido del calentamiento anti-ban. */
+interface WarmupState {
+  sends: number
+}
+
+/** Token aleatorio corto para IDs de mensaje menos secuenciales. */
+function randomIdToken(): string {
+  return Math.random().toString(36).slice(2, 10)
+}
 
 /**
  * Cliente principal. Mantiene una máquina de estados, aplica backoff con jitter,
@@ -77,11 +103,18 @@ export class BaileysClient {
   private readonly messageStore: MessageStore
   private readonly retryCache: RetryCache
   private readonly limiter: SendLimiter
+  private readonly antiBan: AntiBanPolicy
   private readonly resendPolicy: { max: number; cooldownMs: number; windowMs: number }
   private readonly resendAttempts = new Map<string, { count: number; firstAt: number; lastAt: number }>()
   private readonly followedNewsletters = new Set<string>()
   private dailyCount = 0
   private dailyKey = ''
+  /** Envíos acumulados del número (persistidos) para el calentamiento. */
+  private warmupCount = 0
+  private warmupStore?: JsonFileStore<WarmupState>
+  private warmupWriter?: DebouncedWriter<WarmupState>
+  /** Latidos `stale` consecutivos con socket sano (evita reconexiones falsas). */
+  private staleStrikes = 0
   private readonly stats: ClientStats = {
     reconnects: 0,
     messagesSent: 0,
@@ -123,6 +156,18 @@ export class BaileysClient {
     }, this.logger)
     this.retryCache = this.opts.retry.retryCache ?? createRetryCache()
     this.limiter = new SendLimiter(this.opts.sending, this.logger)
+    if (this.opts.antiBan.warmup?.enabled) {
+      this.warmupStore = new JsonFileStore<WarmupState>(
+        `${this.opts.sessionDir.replace(/[/\\]+$/, '')}/antiban-warmup.json`,
+        this.logger,
+      )
+      this.warmupWriter = new DebouncedWriter(this.warmupStore, 500)
+    }
+    this.antiBan = new AntiBanPolicy(this.opts.antiBan, {
+      logger: this.logger,
+      lifetimeSends: () => this.warmupCount,
+      onAdmit: () => this.recordWarmupSend(),
+    })
     this.resendPolicy = {
       max: Math.max(1, Math.floor(this.opts.retry.maxResendRequests ?? 2)),
       cooldownMs: Math.max(0, this.opts.retry.resendCooldownMs ?? 30_000),
@@ -242,12 +287,32 @@ export class BaileysClient {
     this.setState('starting')
     this.starting = (async () => {
       try {
+        await this.loadWarmupCount()
         await this.beginCycle()
       } finally {
         this.starting = undefined
       }
     })()
     return this.starting
+  }
+
+  /** Carga el contador persistido de envíos para el calentamiento (si está activo). */
+  private async loadWarmupCount(): Promise<void> {
+    if (!this.warmupStore) return
+    try {
+      const state = await this.warmupStore.read()
+      this.warmupCount = typeof state?.sends === 'number' && state.sends >= 0 ? state.sends : 0
+    } catch {
+      // Sin contador previo: el calentamiento arranca desde cero (lo cual es lo seguro).
+      this.warmupCount = 0
+    }
+  }
+
+  /** Incrementa y persiste (diferido) el contador de calentamiento tras un envío admitido. */
+  private recordWarmupSend(): void {
+    if (!this.warmupStore || !this.warmupWriter) return
+    this.warmupCount += 1
+    this.warmupWriter.schedule({ sends: this.warmupCount })
   }
 
   /** Detiene el cliente de forma idempotente y espera a soltar el socket. */
@@ -284,7 +349,7 @@ export class BaileysClient {
         this.events.emit('sent', { id: result.id, to, kind: 'text' })
         return { id: result.id, queued: false }
       } catch (error) {
-        if (isDailyLimitError(error)) throw error
+        if (isNonRetryableError(error)) throw error
         this.stats.messagesFailed += 1
         this.stats.lastError = error
         this.events.emit('error', { where: 'sendText', error })
@@ -410,6 +475,21 @@ export class BaileysClient {
     return await socket.downloadMedia(message)
   }
 
+  /** Extrae las URLs de un texto (o de un mensaje entrante). */
+  extractLinks(textOrMessage: string | NormalizedMessage): string[] {
+    return extractLinks(typeof textOrMessage === 'string' ? textOrMessage : textOrMessage?.text)
+  }
+
+  /** Extrae los links de invitación a grupo de un texto o mensaje. */
+  extractGroupInviteLinks(textOrMessage: string | NormalizedMessage): string[] {
+    return extractGroupInviteLinks(typeof textOrMessage === 'string' ? textOrMessage : textOrMessage?.text)
+  }
+
+  /** Clasifica los links de un texto: invitación a grupo, acortador o URL. */
+  inspectLinks(textOrMessage: string | NormalizedMessage): ReturnType<typeof inspectLinks> {
+    return inspectLinks(typeof textOrMessage === 'string' ? textOrMessage : textOrMessage?.text)
+  }
+
   /** Fusiona las opciones de multimedia con el contenido base sin pisar campos explícitos. */
   private buildMediaContent(base: Record<string, unknown>, options: MediaSendOptions): Record<string, unknown> {
     const content: Record<string, unknown> = { ...base }
@@ -456,7 +536,7 @@ export class BaileysClient {
         this.events.emit('sent', { id: result.id, to, kind: 'buttons' })
         return { id: result.id, queued: false }
       } catch (error) {
-        if (isDailyLimitError(error)) throw error
+        if (isNonRetryableError(error)) throw error
         this.stats.messagesFailed += 1
         this.stats.lastError = error
         this.events.emit('error', { where: 'sendButtons', error })
@@ -495,7 +575,7 @@ export class BaileysClient {
         this.events.emit('sent', { id: result.id, to, kind: 'interactive' })
         return { id: result.id, queued: false }
       } catch (error) {
-        if (isDailyLimitError(error)) throw error
+        if (isNonRetryableError(error)) throw error
         this.stats.messagesFailed += 1
         this.stats.lastError = error
         this.events.emit('error', { where: 'sendInteractive', error })
@@ -533,7 +613,7 @@ export class BaileysClient {
         this.events.emit('sent', { id: result.id, to, kind: 'carousel' })
         return { id: result.id, queued: false }
       } catch (error) {
-        if (isDailyLimitError(error)) throw error
+        if (isNonRetryableError(error)) throw error
         this.stats.messagesFailed += 1
         this.stats.lastError = error
         this.events.emit('error', { where: 'sendCarousel', error })
@@ -647,7 +727,7 @@ export class BaileysClient {
         this.events.emit('sent', { id: result.id, to: payload.to, kind: payload.kind })
         return { id: result.id, queued: false }
       } catch (error) {
-        if (isDailyLimitError(error)) throw error
+        if (isNonRetryableError(error)) throw error
         this.stats.messagesFailed += 1
         this.stats.lastError = error
         this.events.emit('error', { where, error })
@@ -688,6 +768,9 @@ export class BaileysClient {
     socket: LiveSocket,
     payload: OutboundMessage,
   ): Promise<{ id: string; kind: OutboundKind }> {
+    // Anti-ban: espera/ralentía según grupo, chat, links e invitaciones, y lanza
+    // `AntiBanError` si se supera un tope duro. Va antes de reservar el slot.
+    await this.antiBan.admit(this.admitContext(payload))
     const release = await this.limiter.acquire(payload.to)
     try {
       this.checkDailyLimit()
@@ -700,6 +783,15 @@ export class BaileysClient {
       return result
     } finally {
       release()
+    }
+  }
+
+  /** Construye el contexto que consulta la política anti-ban para un envío. */
+  private admitContext(payload: OutboundMessage): AdmitContext {
+    return {
+      to: payload.to,
+      isGroup: payload.to.endsWith('@g.us'),
+      text: payload.text ?? '',
     }
   }
 
@@ -902,6 +994,7 @@ export class BaileysClient {
         const open = payload as SocketAdapterEvents['open']
         const connectedAttempt = this.attempt
         this.lastActivityAt = open.at
+        this.staleStrikes = 0
         this.attempt = 0
         this.stats.connectedAt = open.at
         this.stats.lastError = undefined
@@ -933,6 +1026,7 @@ export class BaileysClient {
         const message = payload as NormalizedMessage
         // Defensa en profundidad: un adaptador externo puede emitir segundos.
         this.lastActivityAt = toMillis(message.timestamp)
+        this.staleStrikes = 0
         if (message.unavailable) {
           // Placeholder de WhatsApp: no lo tratamos como texto ni disparamos botones.
           // Pedimos el contenido real al teléfono, pero con límite y pausa para no
@@ -1026,6 +1120,9 @@ export class BaileysClient {
     if (reason === 'manual') return false
     if (reason === 'loggedOut' && !this.opts.reconnectOnLoggedOut) return false
     if (reason === 'banned' && !this.opts.reconnectOnBanned) return false
+    // `replaced`: la sesión se abrió en otro dispositivo. Reconectar solo crea un
+    // bucle de choques (440) que delata al bot; se detiene salvo opción explícita.
+    if (reason === 'replaced' && !this.opts.reconnectOnReplaced) return false
     if (this.attempt >= this.opts.maxReconnectAttempts) {
       this.logger.warn('max reconnect attempts reached', { attempts: this.attempt })
       return false
@@ -1072,10 +1169,27 @@ export class BaileysClient {
       return
     }
 
-    if (!stale && healthy) return
+    if (!stale && healthy) {
+      this.staleStrikes = 0
+      return
+    }
+
+    // Socket sano pero sin actividad: en vez de matar la conexión en el primer
+    // latido `stale` (típico en chats tranquilos), lo confirmamos en varios.
+    // Un socket realmente caído llega como `!healthy` y se corta al instante.
+    if (healthy && stale) {
+      this.staleStrikes += 1
+      if (this.staleStrikes < this.opts.staleConfirmBeats) {
+        this.logger.debug('stale detected, confirming on next beat', {
+          strikes: this.staleStrikes,
+          required: this.opts.staleConfirmBeats,
+        })
+        return
+      }
+    }
 
     const error = new Error(stale ? 'connection stale' : 'health check failed')
-    this.logger.warn('forcing reconnect', { stale, healthy })
+    this.logger.warn('forcing reconnect', { stale, healthy, strikes: this.staleStrikes })
     this.events.emit('error', { where: 'heartbeat', error })
     this.handleClose(gen, { reason: 'stale', error, at: Date.now() })
   }
@@ -1164,6 +1278,7 @@ export class BaileysClient {
     this.clearConnectionTimers()
 
     await this.flushCreds()
+    await this.warmupWriter?.flush().catch(() => undefined)
     const socket = this.socket
     this.socket = undefined
     try {
@@ -1231,7 +1346,12 @@ export class BaileysClient {
   }
 }
 
-function isDailyLimitError(error: unknown): boolean {
+/**
+ * Errores que no merece la pena reenrolar: el tope diario global y los bloqueos
+ * duros del anti-ban. Reintentarlos de inmediato solo añade tráfico sospechoso.
+ */
+function isNonRetryableError(error: unknown): boolean {
+  if (isAntiBanError(error)) return true
   return typeof error === 'object' && error !== null && (error as { code?: string }).code === 'DAILY_LIMIT'
 }
 
@@ -1422,6 +1542,8 @@ function resolveOptions(options: ClientOptions): ResolvedOptions {
     restartDelayMs: Math.max(0, options.restartDelayMs ?? 250),
     reconnectOnLoggedOut: options.reconnectOnLoggedOut ?? false,
     reconnectOnBanned: options.reconnectOnBanned ?? false,
+    reconnectOnReplaced: options.reconnectOnReplaced ?? false,
+    staleConfirmBeats: Math.max(1, Math.floor(options.staleConfirmBeats ?? 2)),
     queue: { ...tuning.queue, ...options.queue },
     socketOptions: options.socketOptions ?? {},
     retry: { ...tuning.retry, ...options.retry },
@@ -1429,5 +1551,18 @@ function resolveOptions(options: ClientOptions): ResolvedOptions {
       .map((jid) => String(jid).trim())
       .filter((jid) => jid.length > 0),
     sending: resolveSending(options.sending),
+    antiBan: resolveAntiBanOptions(options.antiBan),
   }
+}
+
+/**
+ * Resuelve la configuración anti-ban. Sin `antiBan` no se aplica ningún tope
+ * (comportamiento previo); `true`/`'balanced'` activa el preset equilibrado,
+ * `'paranoid'` el estricto y un objeto se fusiona sobre el equilibrado.
+ */
+function resolveAntiBanOptions(value: ClientOptions['antiBan']): AntiBanOptions {
+  if (value === true || value === 'balanced') return { ...BALANCED_ANTIBAN }
+  if (value === 'paranoid') return { ...PARANOID_ANTIBAN }
+  if (value && typeof value === 'object') return { ...BALANCED_ANTIBAN, ...value }
+  return {}
 }

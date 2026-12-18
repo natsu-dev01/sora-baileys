@@ -17,6 +17,7 @@ import type {
 } from '../core/interactive.js'
 import { readFileSync } from 'node:fs'
 import { createRetryCache } from '../core/message-store.js'
+import { extractGroupInviteLinks, extractLinks } from '../core/antiban.js'
 import { toMillis } from '../core/time.js'
 import type {
   AdvancedInteractiveOptions,
@@ -245,6 +246,8 @@ export function classifyClose(mod: BaileysModule, error: unknown): CloseReason {
   if (status === reasons.loggedOut || status === reasons.badSession) return 'loggedOut'
   if (status === reasons.forbidden) return 'banned'
   if (status === reasons.restartRequired) return 'restart'
+  // 440: la sesión se abrió en otro dispositivo. Reconectar solo genera un bucle.
+  if (status === reasons.connectionReplaced) return 'replaced'
   return 'network'
 }
 
@@ -332,10 +335,14 @@ export function normalizeMessage(message: Record<string, unknown>): NormalizedMe
       }
     : undefined
 
+  const text = content.conversation ?? content.extendedTextMessage?.text ?? buttonText ?? interactiveText ?? media.caption ?? ''
+  const links = unavailable ? [] : extractLinks(text)
+  const groupInviteLinks = unavailable ? [] : extractGroupInviteLinks(text)
+
   return {
     id: key.id ?? `unknown-${Date.now()}`,
     from: remoteJid,
-    text: content.conversation ?? content.extendedTextMessage?.text ?? buttonText ?? interactiveText ?? media.caption ?? '',
+    text,
     timestamp,
     groupId: remoteJid.endsWith('@g.us') ? remoteJid : undefined,
     buttonId: unavailable ? undefined : buttonId ?? interactiveId,
@@ -352,6 +359,8 @@ export function normalizeMessage(message: Record<string, unknown>): NormalizedMe
     latitude: media.latitude,
     longitude: media.longitude,
     key: normalizedKey,
+    links: links.length > 0 ? links : undefined,
+    groupInviteLinks: groupInviteLinks.length > 0 ? groupInviteLinks : undefined,
     raw: message,
   }
 }

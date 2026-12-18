@@ -8,6 +8,27 @@ export { MockAdapter } from './adapters/mock-adapter.js'
 export type { MockAdapterOptions } from './adapters/mock-adapter.js'
 export { backoffDelay, resolveBackoff, DEFAULT_BACKOFF } from './core/backoff.js'
 export type { ResolvedBackoff } from './core/backoff.js'
+export {
+  AntiBanPolicy,
+  AntiBanError,
+  isAntiBanError,
+  extractLinks,
+  extractGroupInviteLinks,
+  classifyLink,
+  isGroupInviteLink,
+  inspectLinks,
+  BALANCED_ANTIBAN,
+  PARANOID_ANTIBAN,
+} from './core/antiban.js'
+export type {
+  AdmitContext,
+  AntiBanBlockCode,
+  AntiBanOptions,
+  AntiBanVerdict,
+  LinkClass,
+  QuietHoursOptions,
+  WarmupOptions,
+} from './core/antiban.js'
 export { Emitter } from './core/emitter.js'
 export type { Listener } from './core/emitter.js'
 export { createLogger, noopLogger } from './core/logger.js'

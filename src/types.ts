@@ -6,6 +6,7 @@ import type {
   LimitedTimeOfferOptions,
   TapTargetOptions,
 } from './core/interactive.js'
+import type { AntiBanOptions } from './core/antiban.js'
 
 /** Estados del ciclo de vida del cliente. */
 export type ConnectionState =
@@ -24,6 +25,8 @@ export type CloseReason =
   | 'network'
   | 'restart'
   | 'stale'
+  /** La sesión se abrió en otro dispositivo (440); reconectar provoca un bucle. */
+  | 'replaced'
   | 'manual'
   | 'unknown'
 
@@ -298,6 +301,10 @@ export interface NormalizedMessage {
   longitude?: number
   /** Clave del mensaje; úsala para reaccionar o citar (`sendReaction`, `quoted`). */
   key?: MessageKey
+  /** URLs detectadas en el texto del mensaje. */
+  links?: string[]
+  /** Links de invitación a grupo detectados (vector típico de baneo al compartirlos). */
+  groupInviteLinks?: string[]
   raw?: unknown
 }
 
@@ -397,6 +404,10 @@ export interface ClientOptions {
   reconnectOnLoggedOut?: boolean
   /** Reconectar aunque el motivo sea banned. Por defecto false. */
   reconnectOnBanned?: boolean
+  /** Reconectar aunque la sesión haya sido reemplazada por otro dispositivo (440). Por defecto false. */
+  reconnectOnReplaced?: boolean
+  /** Latidos `stale` consecutivos con socket sano antes de forzar reconexión. Por defecto 2. */
+  staleConfirmBeats?: number
   /** Retardo antes de reconectar tras un `restart` interno. Por defecto 250 ms. */
   restartDelayMs?: number
   queue?: QueueOptions
@@ -410,6 +421,12 @@ export interface ClientOptions {
   autoFollowNewsletters?: string[]
   /** Velocidad de envío y medidas anti-ban. */
   sending?: SendingOptions
+  /**
+   * Protección anti-baneo por grupo, chat y link. Sin definir, no aplica topes
+   * (comportamiento previo). `true`/`'balanced'` activa el preset equilibrado,
+   * `'paranoid'` el estricto, y un objeto se fusiona sobre el equilibrado.
+   */
+  antiBan?: boolean | 'balanced' | 'paranoid' | AntiBanOptions
 }
 
 /** Eventos que un adaptador puede emitir hacia el cliente. */
