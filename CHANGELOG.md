@@ -7,6 +7,11 @@ y el proyecto adhiere a [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-18
+
+### Fixed
+- `AntiBanPolicy.admit`: el `sleep` de los cooldowns usa ahora un timer **referenciado**. Con `unref`, un proceso de corta duración podía vaciar el event loop durante una espera de cooldown y colgar la promesa (mismo clase de bug que el arreglo de `waitForEvent` en 0.3.1).
+
 ## [0.3.2] - 2026-12-18
 
 ### Changed
@@ -68,7 +73,8 @@ y el proyecto adhiere a [Versionado Semántico](https://semver.org/lang/es/).
 - Control de ritmo de envío y medidas anti-ban básicas (token bucket, cooldown por destinatario, límite diario).
 - Re-export del transporte en `@sora/baileys/upstream` y menús CLI (`choose`, `promptText`).
 
-[Unreleased]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/natsu-dev01/sora-baileys/compare/v0.2.0...v0.3.0

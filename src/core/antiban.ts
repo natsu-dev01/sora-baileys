@@ -416,8 +416,10 @@ export class AntiBanPolicy {
 function sleep(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve()
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    timer.unref?.()
+    // Timer referenciado a propósito: durante un cooldown hay un envío en
+    // curso y el proceso debe permanecer vivo hasta completarlo. Con `unref`
+    // un proceso corto podía vaciar el event loop y colgar la promesa.
+    setTimeout(resolve, ms)
   })
 }
 
