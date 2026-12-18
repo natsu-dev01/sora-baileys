@@ -7,6 +7,12 @@ y el proyecto adhiere a [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-18
+
+### Changed
+- **`@whiskeysockets/baileys` actualizado de `7.0.0-rc14` a `^7.2.4`** (versión `latest`): incluye el fix oficial del ack de stanzas `<status>` (llegó en 7.0.1, que evitaba el corte de sesión cada ~50 min con código 500) y los ajustes de protocolo hasta 7.2.4.
+- Verificado: `makeWASocket`, `useMultiFileAuthState`, `DisconnectReason` (440/401/500/515/403), `Browsers`, `downloadMediaMessage`, `fetchLatestBaileysVersion`, `DEFAULT_CONNECTION_CONFIG`, `proto` y las 16 opciones de socket que usan el adaptador y los bots siguen existentes; suite 71/71 en verde.
+
 ## [0.3.1] - 2026-12-18
 
 ### Fixed
@@ -62,7 +68,8 @@ y el proyecto adhiere a [Versionado Semántico](https://semver.org/lang/es/).
 - Control de ritmo de envío y medidas anti-ban básicas (token bucket, cooldown por destinatario, límite diario).
 - Re-export del transporte en `@sora/baileys/upstream` y menús CLI (`choose`, `promptText`).
 
-[Unreleased]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/natsu-dev01/sora-baileys/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/natsu-dev01/sora-baileys/compare/v0.1.1...v0.2.0
