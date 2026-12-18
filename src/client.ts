@@ -905,7 +905,10 @@ export class BaileysClient {
         cleanup()
         reject(new Error(`timeout waiting for state "${target}" (current: ${this.state})`))
       }, timeoutMs)
-      timer.unref?.()
+      // Timer referenciado a propósito: una espera explícita debe mantener vivo el
+      // proceso hasta el evento o el timeout. Si estuviera `unref`, el event loop
+      // podría vaciarse antes (los timers internos del cliente también lo están) y
+      // la promesa quedaría colgada — visible en tests con `node --test`.
     })
   }
 
@@ -930,7 +933,8 @@ export class BaileysClient {
         cleanup()
         reject(new Error(`timeout waiting for event "${String(event)}"`))
       }, timeoutMs)
-      timer.unref?.()
+      // Ver nota en `waitForState`: el timer se mantiene referenciado para que la
+      // espera explícita no quede colgada si el event loop se vacía.
     })
   }
 

@@ -7,6 +7,14 @@ y el proyecto adhiere a [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-18
+
+### Fixed
+- `waitForState` y `waitForEvent` mantienen su timer de timeout **referenciado** (ya no `unref`). Antes, si el event loop se vaciaba mientras una espera estaba pendiente (los timers internos del cliente —heartbeat, backoff— también están `unref`'d), la promesa quedaba colgada y `node --test` cancelaba los tests con *"Promise resolution is still pending but the event loop has already resolved"*. Ahora una espera explícita mantiene vivo el proceso hasta el evento o el timeout.
+
+### Added
+- Automatización de releases: `CHANGELOG.md`, workflow de CI (`.github/workflows/ci.yml`, Node 20/22/24) y workflow de release (`.github/workflows/release.yml`, en tag `v*`: build + test + GitHub Release + npm opcional), más `RELEASING.md`.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added
@@ -54,7 +62,8 @@ y el proyecto adhiere a [Versionado Semántico](https://semver.org/lang/es/).
 - Control de ritmo de envío y medidas anti-ban básicas (token bucket, cooldown por destinatario, límite diario).
 - Re-export del transporte en `@sora/baileys/upstream` y menús CLI (`choose`, `promptText`).
 
-[Unreleased]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/natsu-dev01/sora-baileys/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/natsu-dev01/sora-baileys/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/natsu-dev01/sora-baileys/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/natsu-dev01/sora-baileys/compare/v0.1.0...v0.1.1
